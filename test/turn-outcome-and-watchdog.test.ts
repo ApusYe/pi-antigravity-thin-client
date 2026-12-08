@@ -722,6 +722,69 @@ rl.on("line", async (line) => {
       return;
     }
 
+    if (text === "SQLITE_STEP17_NOT_FOUND_WITH_BANNER") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "\\n⚠ NOT_FOUND (code 404): Requested entity was not found.\\n" },
+          },
+        },
+      });
+      writeErrorStep(
+        sessionId,
+        10,
+        "Agent execution terminated due to error.\\nNOT_FOUND (code 404): Requested entity was not found.\\n" +
+          JSON.stringify({
+            error: {
+              code: 404,
+              message: "Requested entity was not found.",
+              status: "NOT_FOUND",
+            },
+          }),
+      );
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text === "BANNER_ONLY_NOT_FOUND_NO_SQLITE") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "\\n⚠ NOT_FOUND (code 404): Requested entity was not found.\\n" },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text === "TRANSIENT_NOT_FOUND_BANNER_THEN_RECOVERY") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: "⚠ NOT_FOUND (code 404): Requested entity was not found.\\nRecovered cleanly.",
+            },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
     if (text === "STOP_REASON_REFUSAL") {
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "refusal" } });
       return;
@@ -958,6 +1021,33 @@ describe("SQLite turn outcome classifier and watermark inspection", () => {
 		assert.match(subOutcome.message, /\/agy login/);
 		assert.equal(isRetryableAssistantError(makeFailedAssistant(subOutcome.message)), false);
 
+		for (const notFoundPayload of [
+			'Agent execution terminated due to error.\nNOT_FOUND (code 404): Requested entity was not found.\n{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}',
+			"NOT_FOUND (code 404): Requested entity was not found.",
+			"Error 404, Message: Requested entity was not found., Status: NOT_FOUND",
+			'{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}',
+		]) {
+			const nfOutcome = classifyAntigravityTurnOutcome("end_turn", notFoundPayload, fixedNowMs);
+			assert.ok(nfOutcome);
+			assert.equal(nfOutcome.kind, "not_found");
+			assert.equal(nfOutcome.httpStatus, 404);
+			assert.match(nfOutcome.message, /404 NOT_FOUND/);
+			assert.match(nfOutcome.message, /session is still intact/i);
+			assert.match(nfOutcome.message, /send a message to continue/i);
+			assert.equal(isRetryableAssistantError(makeFailedAssistant(nfOutcome.message)), false);
+		}
+
+		const specific404 = classifyAntigravityTurnOutcome(
+			"end_turn",
+			"NOT_FOUND (code 404): Model foo was not found.",
+			fixedNowMs,
+		);
+		assert.ok(specific404);
+		assert.equal(specific404.kind, "api_error");
+		assert.equal(specific404.httpStatus, 404);
+		assert.equal(specific404.message, "Model foo was not found.");
+		assert.equal(isRetryableAssistantError(makeFailedAssistant(specific404.message)), false);
+
 		const genericApi = classifyAntigravityTurnOutcome(
 			"end_turn",
 			"Error 502, Message: Upstream bad gateway, Status: 502 Bad Gateway",
@@ -1139,6 +1229,71 @@ describe("TurnCoordinator outcome, permissions, mode updates, usage forwarding, 
 			assert.match(r4.errorMessage ?? "", /\/new/);
 			assert.match(r4.errorMessage ?? "", /media/i);
 			assert.equal(isRetryableAssistantError(r4), false);
+
+			const notFoundStatuses: number[] = [];
+			const u5: UserMessage = { role: "user", content: "SQLITE_STEP17_NOT_FOUND_WITH_BANNER", timestamp: 5 };
+			const r5 = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u5], tools }), {
+					sessionId: "pi-outcome-5",
+					onResponse: (res) => {
+						notFoundStatuses.push(res.status);
+					},
+				})
+				.result();
+			assert.equal(r5.stopReason, "error");
+			assert.match(r5.errorMessage ?? "", /404 NOT_FOUND/);
+			assert.match(r5.errorMessage ?? "", /session is still intact/i);
+			assert.equal(isRetryableAssistantError(r5), false);
+			assert.ok(
+				notFoundStatuses.includes(404),
+				`expected telemetry status 404, got ${notFoundStatuses.join(",")}`,
+			);
+			const r5Text = r5.content
+				.filter((b) => b.type === "text")
+				.map((b) => b.text)
+				.join("");
+			assert.doesNotMatch(r5Text, /⚠\s*NOT_FOUND/);
+
+			const bannerOnlyStatuses: number[] = [];
+			const u6: UserMessage = { role: "user", content: "BANNER_ONLY_NOT_FOUND_NO_SQLITE", timestamp: 6 };
+			const r6 = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u6], tools }), {
+					sessionId: "pi-outcome-6",
+					onResponse: (res) => {
+						bannerOnlyStatuses.push(res.status);
+					},
+				})
+				.result();
+			assert.equal(r6.stopReason, "error");
+			assert.match(r6.errorMessage ?? "", /404 NOT_FOUND/);
+			assert.match(r6.errorMessage ?? "", /session is still intact/i);
+			assert.equal(isRetryableAssistantError(r6), false);
+			assert.ok(
+				bannerOnlyStatuses.includes(404),
+				`expected fallback telemetry status 404, got ${bannerOnlyStatuses.join(",")}`,
+			);
+			const r6Text = r6.content
+				.filter((b) => b.type === "text")
+				.map((b) => b.text)
+				.join("");
+			assert.doesNotMatch(r6Text, /⚠\s*NOT_FOUND/);
+
+			const u7: UserMessage = {
+				role: "user",
+				content: "TRANSIENT_NOT_FOUND_BANNER_THEN_RECOVERY",
+				timestamp: 7,
+			};
+			const r7 = await coord
+				.streamSimple(TEST_MODEL, normalizeContext({ messages: [u7], tools }), {
+					sessionId: "pi-outcome-7",
+				})
+				.result();
+			assert.equal(r7.stopReason, "stop", `unexpected error: ${r7.errorMessage}`);
+			const r7Text = r7.content
+				.filter((b) => b.type === "text")
+				.map((b) => b.text)
+				.join("");
+			assert.equal(r7Text, "Recovered cleanly.");
 		} finally {
 			await coord.dispose();
 			fs.rmSync(tmpRoot, { recursive: true, force: true });

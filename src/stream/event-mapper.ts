@@ -38,6 +38,16 @@ const TRANSIENT_API_RETRY_LINE_REGEX = /^\s*⚠\s*API error\s*\(attempt\s+\d+\):
 const TRANSIENT_HIGH_TRAFFIC_LINE_REGEX =
 	/^\s*⚠\s*Our servers are experiencing high traffic right now[^(\n]*\(\s*UNAVAILABLE\s*\(code\s*503\):\s*.+\)\s*$/i;
 
+/**
+ * Matches AGY 1.5's injected Google RPC status error banners (e.g.
+ * `⚠ NOT_FOUND (code 404): Requested entity was not found.`,
+ * `⚠ UNAVAILABLE (code 503): ...`, `⚠ INTERNAL (code 500): ...`).
+ * Stripped from assistant text outside code fences so they neither pollute recovered replies
+ * nor duplicate the structured turn outcome error reported from AGY's trajectory log.
+ */
+const INJECTED_STATUS_ERROR_LINE_REGEX =
+	/^\s*⚠\s*(?:CANCELLED|UNKNOWN|INVALID_ARGUMENT|DEADLINE_EXCEEDED|NOT_FOUND|ALREADY_EXISTS|PERMISSION_DENIED|UNAUTHENTICATED|FAILED_PRECONDITION|ABORTED|OUT_OF_RANGE|UNIMPLEMENTED|INTERNAL|UNAVAILABLE|DATA_LOSS)\s*\(code\s+[45]\d\d\):\s*.+$/i;
+
 const SUSPICIOUS_LINE_PREFIXES = [
 	"⚠",
 	"⚠ RESOURCE_EXHAUSTED",
@@ -60,13 +70,19 @@ function isQuotaExhaustedLine(line: string): boolean {
 	return QUOTA_ERROR_LINE_REGEX.test(trimmed) || LEGACY_ATTEMPT_QUOTA_REGEX.test(trimmed);
 }
 
+function isInjectedStatusErrorLine(line: string): boolean {
+	const trimmed = line.trim();
+	if (!trimmed || isQuotaExhaustedLine(trimmed)) return false;
+	return (
+		TRANSIENT_HIGH_TRAFFIC_LINE_REGEX.test(trimmed) ||
+		INJECTED_STATUS_ERROR_LINE_REGEX.test(trimmed)
+	);
+}
+
 function isTransientApiRetryLine(line: string): boolean {
 	const trimmed = line.trim();
-	if (!trimmed) return false;
-	return (
-		!isQuotaExhaustedLine(trimmed) &&
-		(TRANSIENT_API_RETRY_LINE_REGEX.test(trimmed) || TRANSIENT_HIGH_TRAFFIC_LINE_REGEX.test(trimmed))
-	);
+	if (!trimmed || isQuotaExhaustedLine(trimmed)) return false;
+	return TRANSIENT_API_RETRY_LINE_REGEX.test(trimmed) || isInjectedStatusErrorLine(trimmed);
 }
 
 function mightBecomeFenceOrQuotaLine(lineStartFragment: string, inFenceBlock: boolean): boolean {
@@ -85,6 +101,9 @@ function mightBecomeFenceOrQuotaLine(lineStartFragment: string, inFenceBlock: bo
 	if (isQuotaExhaustedLine(trimmed)) {
 		return true;
 	}
+	if (isTransientApiRetryLine(trimmed)) {
+		return trimmed.length < 512;
+	}
 	for (const prefix of SUSPICIOUS_LINE_PREFIXES) {
 		if (prefix.startsWith(trimmed) || trimmed.startsWith(prefix)) {
 			return trimmed.length < 240;
@@ -101,10 +120,48 @@ export class QuotaSoftErrorFilter {
 	private heldLine = "";
 	private atLineStart = true;
 	private detectedError?: string;
+	private trailingStatusError?: string;
 	private inFenceBlock = false;
 
 	get quotaErrorMessage(): string | undefined {
 		return this.detectedError;
+	}
+
+	/**
+	 * Returns the latest stripped AGY status-error banner when no non-whitespace reply text
+	 * has followed it (including a banner still buffered in `heldLine` without a trailing newline).
+	 * Used as a read-only fallback on `end_turn` if AGY's SQLite trajectory log is unavailable.
+	 */
+	peekTrailingStatusError(): string | undefined {
+		if (this.detectedError) {
+			return undefined;
+		}
+		if (this.heldLine.length > 0) {
+			const trimmed = this.heldLine.trim();
+			if (this.atLineStart && !this.inFenceBlock) {
+				if (!trimmed) {
+					return this.trailingStatusError;
+				}
+				if (isQuotaExhaustedLine(trimmed)) {
+					return undefined;
+				}
+				if (isInjectedStatusErrorLine(trimmed)) {
+					return trimmed.replace(/^\s*⚠\s*/, "").trim();
+				}
+				if (TRANSIENT_API_RETRY_LINE_REGEX.test(trimmed)) {
+					return this.trailingStatusError;
+				}
+				return undefined;
+			}
+			if (trimmed.length > 0) {
+				return undefined;
+			}
+		}
+		return this.trailingStatusError;
+	}
+
+	clearTrailingStatusError(): void {
+		this.trailingStatusError = undefined;
 	}
 
 	push(chunk: string): { safeText: string; quotaError?: string } {
@@ -126,16 +183,24 @@ export class QuotaSoftErrorFilter {
 			if (this.atLineStart) {
 				if (/^\s*```/.test(seg)) {
 					this.inFenceBlock = !this.inFenceBlock;
+					this.trailingStatusError = undefined;
 				} else if (!this.inFenceBlock && isQuotaExhaustedLine(seg)) {
 					this.detectedError = seg.replace(/^\s*⚠\s*/, "").trim();
+					this.trailingStatusError = undefined;
 					return {
 						safeText: safeParts.join(""),
 						quotaError: this.detectedError,
 					};
 				} else if (!this.inFenceBlock && isTransientApiRetryLine(seg)) {
+					if (isInjectedStatusErrorLine(seg)) {
+						this.trailingStatusError = seg.replace(/^\s*⚠\s*/, "").trim();
+					}
 					this.atLineStart = true;
 					continue;
 				}
+			}
+			if (seg.trim().length > 0) {
+				this.trailingStatusError = undefined;
 			}
 			safeParts.push(`${seg}\n`);
 			this.atLineStart = true;
@@ -144,9 +209,13 @@ export class QuotaSoftErrorFilter {
 		const tail = segments[segments.length - 1];
 		if (tail.length > 0) {
 			if (!this.atLineStart) {
+				if (tail.trim().length > 0) {
+					this.trailingStatusError = undefined;
+				}
 				safeParts.push(tail);
 			} else if (!this.inFenceBlock && isQuotaExhaustedLine(tail)) {
 				this.detectedError = tail.replace(/^\s*⚠\s*/, "").trim();
+				this.trailingStatusError = undefined;
 				return {
 					safeText: safeParts.join(""),
 					quotaError: this.detectedError,
@@ -154,6 +223,9 @@ export class QuotaSoftErrorFilter {
 			} else if (mightBecomeFenceOrQuotaLine(tail, this.inFenceBlock)) {
 				this.heldLine = tail;
 			} else {
+				if (tail.trim().length > 0) {
+					this.trailingStatusError = undefined;
+				}
 				safeParts.push(tail);
 				this.atLineStart = false;
 			}
@@ -175,12 +247,20 @@ export class QuotaSoftErrorFilter {
 		if (this.atLineStart) {
 			if (/^\s*```/.test(rem)) {
 				this.inFenceBlock = !this.inFenceBlock;
+				this.trailingStatusError = undefined;
 			} else if (!this.inFenceBlock && isQuotaExhaustedLine(rem)) {
 				this.detectedError = rem.replace(/^\s*⚠\s*/, "").trim();
+				this.trailingStatusError = undefined;
 				return { safeText: "", quotaError: this.detectedError };
 			} else if (!this.inFenceBlock && isTransientApiRetryLine(rem)) {
+				if (isInjectedStatusErrorLine(rem)) {
+					this.trailingStatusError = rem.replace(/^\s*⚠\s*/, "").trim();
+				}
 				return { safeText: "" };
 			}
+		}
+		if (rem.trim().length > 0) {
+			this.trailingStatusError = undefined;
 		}
 		this.atLineStart = false;
 		return { safeText: rem };
@@ -285,6 +365,11 @@ export class StepStreamWriter {
 		return this.terminated;
 	}
 
+	/** Latest stripped AGY status-error banner when no model output followed it. */
+	get trailingStatusError(): string | undefined {
+		return this.messageFilter.peekTrailingStatusError();
+	}
+
 	/** 当前单步流式产生的输出 Token 估算值（含思考、正文与工具调用参数） */
 	get estimatedOutputTokens(): number {
 		return Math.ceil(this.rawEstimatedOutputTokens);
@@ -315,6 +400,8 @@ export class StepStreamWriter {
 
 	appendThinkingDelta(delta: string): void {
 		if (this.terminated || delta.length === 0) return;
+		this.flushHeldText();
+		this.messageFilter.clearTrailingStatusError();
 		this.ensureStarted();
 
 		if (this.openBlock && this.openBlock.kind !== "thinking") {
@@ -375,6 +462,7 @@ export class StepStreamWriter {
 	): Promise<void> {
 		if (this.terminated) return;
 		this.flushHeldText();
+		this.messageFilter.clearTrailingStatusError();
 		this.ensureStarted();
 		this.closeOpenBlock();
 
@@ -439,6 +527,7 @@ export class StepStreamWriter {
 	appendToolCall(call: { id: string; name: string; arguments: JsonObject }): void {
 		if (this.terminated) return;
 		this.flushHeldText();
+		this.messageFilter.clearTrailingStatusError();
 		this.ensureStarted();
 		this.closeOpenBlock();
 

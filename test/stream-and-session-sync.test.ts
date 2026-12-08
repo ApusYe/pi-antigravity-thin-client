@@ -8,6 +8,7 @@ import {
 	normalizeContext,
 	type AssistantMessage,
 	type AssistantMessageEvent,
+	type Model,
 	type ToolResultMessage,
 	type UserMessage,
 } from "@earendil-works/pi-ai";
@@ -1228,6 +1229,87 @@ describe("会话摘要、历史重放与 SQLite 只读快照分叉", () => {
 		assert.equal(fct.quotaError, undefined);
 		assert.ok(fct.safeText.includes("No capacity available"));
 		assert.ok(fct.safeText.includes("Inline: ⚠ Our servers"));
+		assert.equal(fencedTrafficFilter.peekTrailingStatusError(), undefined);
+
+		// 1c. QuotaSoftErrorFilter: strip AGY 1.5 Google RPC status-error banners (e.g. NOT_FOUND 404,
+		// INTERNAL 500) outside fenced code blocks, track trailingStatusError for fallback when no
+		// reply text follows, and clear it once real output recovers.
+		const notFoundBanner = "⚠ NOT_FOUND (code 404): Requested entity was not found.";
+		const notFoundFilter = new QuotaSoftErrorFilter();
+		const nf1 = notFoundFilter.push("\n⚠ NOT_");
+		assert.equal(nf1.safeText, "\n");
+		assert.equal(nf1.quotaError, undefined);
+		assert.equal(notFoundFilter.peekTrailingStatusError(), undefined);
+		const nf2 = notFoundFilter.push("FOUND (code 404): Requested entity was not found.\n");
+		assert.equal(nf2.safeText, "");
+		assert.equal(nf2.quotaError, undefined);
+		assert.equal(
+			notFoundFilter.peekTrailingStatusError(),
+			"NOT_FOUND (code 404): Requested entity was not found.",
+		);
+
+		// Trailing banner without a final newline is visible via peekTrailingStatusError and stripped on flush.
+		const heldNotFoundFilter = new QuotaSoftErrorFilter();
+		const hnf1 = heldNotFoundFilter.push(notFoundBanner);
+		assert.equal(hnf1.safeText, "");
+		assert.equal(
+			heldNotFoundFilter.peekTrailingStatusError(),
+			"NOT_FOUND (code 404): Requested entity was not found.",
+		);
+		const hnf2 = heldNotFoundFilter.flush();
+		assert.equal(hnf2.safeText, "");
+		assert.equal(
+			heldNotFoundFilter.peekTrailingStatusError(),
+			"NOT_FOUND (code 404): Requested entity was not found.",
+		);
+
+		// Recovery text after a stripped status banner clears trailingStatusError.
+		const recoveredFilter = new QuotaSoftErrorFilter();
+		const rec1 = recoveredFilter.push("⚠ INTERNAL (code 500): Internal error encountered.\nRecovered output.\n");
+		assert.equal(rec1.safeText, "Recovered output.\n");
+		assert.equal(recoveredFilter.peekTrailingStatusError(), undefined);
+
+		// Benign warning lines, fenced blocks, and inline examples stay intact and do not trigger trailingStatusError.
+		const benignFilter = new QuotaSoftErrorFilter();
+		const b1 = benignFilter.push(
+			`⚠ Warning: check your config.\n\`\`\`\n${notFoundBanner}\n\`\`\`\nInline: ${notFoundBanner}\n`,
+		);
+		assert.equal(b1.quotaError, undefined);
+		assert.ok(b1.safeText.includes("⚠ Warning: check your config."));
+		assert.ok(b1.safeText.includes("Requested entity was not found."));
+		assert.ok(b1.safeText.includes("Inline: ⚠ NOT_FOUND (code 404)"));
+		assert.equal(benignFilter.peekTrailingStatusError(), undefined);
+
+		// StepStreamWriter clears trailingStatusError when thinking or a tool call arrives after a transient banner.
+		const writerMockModel: Model<"antigravity-acp"> = {
+			id: "gemini-4-neon",
+			name: "Gemini 4 Neon",
+			api: "antigravity-acp",
+			provider: "antigravity",
+			baseUrl: "acp://antigravity-cli",
+			reasoning: true,
+			input: ["text", "image"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 512000,
+			maxTokens: 65536,
+		};
+		const thinkingRecoveryWriter = new StepStreamWriter(writerMockModel);
+		thinkingRecoveryWriter.appendTextDelta(notFoundBanner);
+		assert.equal(
+			thinkingRecoveryWriter.trailingStatusError,
+			"NOT_FOUND (code 404): Requested entity was not found.",
+		);
+		thinkingRecoveryWriter.appendThinkingDelta("Continuing after transient error.");
+		assert.equal(thinkingRecoveryWriter.trailingStatusError, undefined);
+
+		const toolRecoveryWriter = new StepStreamWriter(writerMockModel);
+		toolRecoveryWriter.appendTextDelta(`${notFoundBanner}\n`);
+		assert.equal(
+			toolRecoveryWriter.trailingStatusError,
+			"NOT_FOUND (code 404): Requested entity was not found.",
+		);
+		toolRecoveryWriter.appendToolCall({ id: "call_rec", name: "agy_read", arguments: { path: "a.ts" } });
+		assert.equal(toolRecoveryWriter.trailingStatusError, undefined);
 
 		// 2. readSqliteGenerationUsagesSince 排除 status=6/7/8 失败或未完结步 & waitForSqliteToolStepsSettled 等待 status=2
 		const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agy-status2-settled-"));

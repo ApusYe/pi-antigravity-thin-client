@@ -40,6 +40,9 @@ const INVALID_THINKING_SIGNATURE =
 const INVALID_MEDIA_CODE = /\bINVALID_MEDIA\b/;
 const INVALID_MEDIA_MESSAGE =
 	/^Unable to process input: the file or media data is empty, corrupted, or malformed\.?$/i;
+// Google's upstream API occasionally answers a mid-session request with an opaque 404
+// `NOT_FOUND: Requested entity was not found.` while the local agy conversation remains intact.
+const REQUESTED_ENTITY_NOT_FOUND_MESSAGE = /^Requested entity was not found\.?$/i;
 
 const RESET_TIMESTAMP = /\bquotaResetTimeStamp:"?([^\s\]",]+)"?/;
 const RESET_DELAY = /\bquotaResetDelay:((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?!\w|\.\d)/;
@@ -65,6 +68,7 @@ export type AntigravityTurnOutcomeKind =
 	| "invalid_media"
 	| "validation_required"
 	| "subscription_required"
+	| "not_found"
 	| "api_error";
 
 export interface AntigravityTurnOutcome {
@@ -347,6 +351,40 @@ function hasInvalidMediaError(text: string, apiError: ParsedApiError | undefined
 	);
 }
 
+function hasOpaqueNotFoundError(text: string, apiError: ParsedApiError | undefined): boolean {
+	if (
+		apiError?.httpStatus === 404 &&
+		apiError.status === "NOT_FOUND" &&
+		REQUESTED_ENTITY_NOT_FOUND_MESSAGE.test(apiError.message)
+	) {
+		return true;
+	}
+	for (const match of text.matchAll(ERROR_JSON_START)) {
+		if (match.index === undefined) continue;
+		const json = balancedJsonObject(text, match.index);
+		if (json === undefined) continue;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(json);
+		} catch {
+			continue;
+		}
+		if (!isRecord(parsed) || !isRecord(parsed.error)) {
+			continue;
+		}
+		const errorObj = parsed.error;
+		if (
+			errorObj.code === 404 &&
+			errorObj.status === "NOT_FOUND" &&
+			typeof errorObj.message === "string" &&
+			REQUESTED_ENTITY_NOT_FOUND_MESSAGE.test(errorObj.message.trim())
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
 const NON_RETRYABLE_BACKEND_ERROR_FALLBACK =
 	"Antigravity stopped this turn because of a backend error. Send your message again to try again.";
 
@@ -455,6 +493,15 @@ export function classifyAntigravityTurnOutcome(
 			httpStatus: 403,
 			message:
 				"Antigravity requires an eligible subscription for this account. Check your Google account plan or sign in again with /agy login.",
+		};
+	}
+
+	if (hasOpaqueNotFoundError(text, apiError)) {
+		return {
+			kind: "not_found",
+			httpStatus: 404,
+			message:
+				"Antigravity backend returned 404 NOT_FOUND (Requested entity was not found). Your session is still intact — send a message to continue (or switch models if this repeats).",
 		};
 	}
 
