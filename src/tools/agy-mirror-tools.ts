@@ -22,6 +22,7 @@ import {
 	type AcpToolStatus,
 	isAntigravityUserInputRequest,
 } from "../acp/protocol.ts";
+import { MirrorToolParamsSchema } from "./agy-mirror-defs.ts";
 import {
 	AGY_MIRROR_TOOL_NAMES,
 	type AgyDiffPayload,
@@ -33,26 +34,6 @@ import {
 	getMirrorToolRenderers,
 	QUESTION_PROGRESS_WIDGET_KEY,
 } from "./agy-renderers.ts";
-
-const MirrorToolParamsSchema = Type.Object(
-	{
-		title: Type.Optional(Type.String()),
-		kind: Type.Optional(Type.String()),
-		path: Type.Optional(Type.String()),
-		line: Type.Optional(Type.Number()),
-		limit: Type.Optional(Type.Number()),
-		command: Type.Optional(Type.String()),
-		query: Type.Optional(Type.String()),
-		agentRole: Type.Optional(Type.String()),
-		tool: Type.Optional(Type.String()),
-		prompt: Type.Optional(Type.String()),
-		agentType: Type.Optional(Type.String()),
-		model: Type.Optional(Type.String()),
-		parentModel: Type.Optional(Type.String()),
-		agentCount: Type.Optional(Type.Number()),
-	},
-	{ additionalProperties: true },
-);
 
 export interface ClassifiedMirrorCall {
 	mirrorToolName: AgyMirrorToolName;

@@ -53,151 +53,14 @@ import { createZeroUsage } from "../stream/event-mapper.ts";
 import { classifyAgyToolCall } from "../tools/agy-mirror-tools.ts";
 import { AGY_MIRROR_TOOL_NAMES } from "../tools/agy-renderers.ts";
 import { updateAntigravityStatusBar } from "./status-bar.ts";
+import {
+	ANTIGRAVITY_COMMAND_DESCRIPTION,
+	buildAntigravityCommandCompletions,
+	THIN_CLIENT_FIXED_MODE,
+	ToolActivationController,
+} from "./tool-activation.ts";
 
-const OVERLAPPING_PI_BASE_TOOLS = new Set<string>([
-	"read",
-	"edit",
-	"write",
-	"bash",
-	"powershell",
-	"grep",
-	"find",
-	"ls",
-]);
-
-/**
- * 管理进入或退出 Antigravity 不同工具模式时的 Pi 激活工具集快照与自动恢复。
- * 遵循 Pi 1.6.0 MCP 暴露策略（不强行激活 hidden/deferred 工具），并保留会话途中 `tool_search` 动态加载的工具。
- */
-export class ToolActivationController {
-	private readonly pi: ExtensionAPI;
-	private savedUserActiveTools?: string[];
-	private readonly temporarilyInjectedTools = new Set<string>();
-	private lastAppliedMode?: ToolMode;
-
-	constructor(pi: ExtensionAPI) {
-		this.pi = pi;
-	}
-
-	syncForContext(ctx: ExtensionContext | undefined, config: BridgeConfig): void {
-		const isAgyModel = ctx?.model?.provider === ANTIGRAVITY_PROVIDER_ID;
-
-		if (!isAgyModel || config.toolMode === "pi-tools") {
-			this.restoreUserTools();
-			this.lastAppliedMode = isAgyModel ? "pi-tools" : undefined;
-			return;
-		}
-
-		let current: string[];
-		try {
-			current = this.pi.getActiveTools();
-		} catch {
-			return;
-		}
-
-		const mirrorSet = new Set<string>(AGY_MIRROR_TOOL_NAMES);
-		const hasAnyMirror = current.some((t) => mirrorSet.has(t));
-		const nonMirrorCurrent = current.filter((t) => !mirrorSet.has(t));
-
-		if (!this.savedUserActiveTools && nonMirrorCurrent.length > 0) {
-			this.savedUserActiveTools = nonMirrorCurrent;
-		} else if (this.savedUserActiveTools && hasAnyMirror && nonMirrorCurrent.length > 0) {
-			const merged = new Set(this.savedUserActiveTools);
-			for (const name of nonMirrorCurrent) {
-				if (!OVERLAPPING_PI_BASE_TOOLS.has(name) && !this.temporarilyInjectedTools.has(name)) {
-					merged.add(name);
-				}
-			}
-			this.savedUserActiveTools = Array.from(merged);
-		}
-
-		// 将首次基线与当前运行态中已动态激活（如 tool_search 解锁）的非镜像工具合并，绝不回滚动态工具
-		const activePool = hasAnyMirror
-			? Array.from(
-					new Set([
-						...(this.savedUserActiveTools ?? []),
-						...nonMirrorCurrent.filter((name) => !this.temporarilyInjectedTools.has(name)),
-					]),
-				)
-			: (this.savedUserActiveTools ?? nonMirrorCurrent);
-
-		const flags = resolveEffectiveFlags(config);
-
-		if (config.toolMode === "agy-tools") {
-			if (flags.bridgePiMcp && config.piMcpBridgeStrategy === "via-host") {
-				// 仅保留用户激活集中的 MCP 工具与已启用的 codemode；仅按需补入已注册的 tool_search 入口（绝不强行启用用户关闭的 codemode）
-				let registeredToolSearch: string[] = [];
-				try {
-					registeredToolSearch = this.pi
-						.getAllTools()
-						.map((t) => t.name)
-						.filter((name) => name === "tool_search");
-				} catch {
-					// 忽略未初始化运行态
-				}
-				const activeSet = new Set(activePool);
-				this.temporarilyInjectedTools.clear();
-				for (const name of registeredToolSearch) {
-					if (!activeSet.has(name)) {
-						this.temporarilyInjectedTools.add(name);
-					}
-				}
-				const mcpBridgedTools = Array.from(
-					new Set([
-						...activePool.filter(
-							(name) =>
-								isPiMcpRelatedTool(name) || name === "codemode" || name === "tool_search",
-						),
-						...registeredToolSearch,
-					]),
-				);
-				this.pi.setActiveTools([...AGY_MIRROR_TOOL_NAMES, ...mcpBridgedTools]);
-			} else {
-				this.temporarilyInjectedTools.clear();
-				this.pi.setActiveTools([...AGY_MIRROR_TOOL_NAMES]);
-			}
-		} else {
-			// hybrid：激活镜像工具 + 当前活跃的非重叠扩展/动态工具（保留 tool_search 动态增量，排除临时注入项）
-			const userNonMirrorCurrent = nonMirrorCurrent.filter(
-				(name) => !this.temporarilyInjectedTools.has(name),
-			);
-			const sourceForHybrid =
-				this.lastAppliedMode === "hybrid" && hasAnyMirror ? userNonMirrorCurrent : activePool;
-			const extraTools = sourceForHybrid.filter((name) => !OVERLAPPING_PI_BASE_TOOLS.has(name));
-			this.temporarilyInjectedTools.clear();
-			this.pi.setActiveTools([...AGY_MIRROR_TOOL_NAMES, ...extraTools]);
-		}
-
-		this.lastAppliedMode = config.toolMode;
-	}
-
-	private restoreUserTools(): void {
-		let current: string[];
-		try {
-			current = this.pi.getActiveTools();
-		} catch {
-			return;
-		}
-
-		const mirrorSet = new Set<string>(AGY_MIRROR_TOOL_NAMES);
-		const hasAnyMirror = current.some((t) => mirrorSet.has(t));
-		const nonMirrorCurrent = current.filter(
-			(t) => !mirrorSet.has(t) && !this.temporarilyInjectedTools.has(t),
-		);
-		this.temporarilyInjectedTools.clear();
-
-		if (this.savedUserActiveTools) {
-			const dynamicAdditions = nonMirrorCurrent.filter((t) => !OVERLAPPING_PI_BASE_TOOLS.has(t));
-			const restored = Array.from(new Set([...this.savedUserActiveTools, ...dynamicAdditions]));
-			this.savedUserActiveTools = undefined;
-			this.pi.setActiveTools(restored);
-		} else if (hasAnyMirror) {
-			this.pi.setActiveTools(
-				nonMirrorCurrent.length > 0 ? nonMirrorCurrent : ["read", "bash", "edit", "write"],
-			);
-		}
-	}
-}
+export { THIN_CLIENT_FIXED_MODE, ToolActivationController };
 
 export interface CommandDependencies {
 	pi: ExtensionAPI;
@@ -206,19 +69,6 @@ export interface CommandDependencies {
 	onRefreshProviderModels: (ctx: ExtensionContext) => Promise<number>;
 	onLogout?: () => void;
 }
-
-/** `/agy mode` and `/agy bridge` of upstream: switching away from agy-tools does not exist here. */
-export const THIN_CLIENT_FIXED_MODE =
-	"There is no /agy mode or /agy bridge in this thin client: Antigravity always works with its own tools, and Pi's MCP servers, skills and AGENTS.md are never passed to it.";
-
-const SUBCOMMANDS: AutocompleteItem[] = [
-	{ value: "status", label: "status", description: "Antigravity CLI, subscription tier, execution mode and session" },
-	{ value: "agent-mode", label: "agent-mode", description: "Switch agy's own execution mode (default | accept-edits | plan | auto)" },
-	{ value: "refresh", label: "refresh", description: "Reload the models and thinking levels of this account" },
-	{ value: "sessions", label: "sessions", description: "Browse local agy sessions and import one into Pi" },
-	{ value: "login", label: "login", description: "Sign in with the official agy CLI" },
-	{ value: "logout", label: "logout", description: "Sign out of the agy account" },
-];
 
 const VALID_EXECUTION_MODES: readonly AgyExecutionMode[] = [
 	"default",
@@ -255,95 +105,76 @@ function isAgyVersionOlderThan(
 	return false;
 }
 
-function buildCompletions(prefix: string): AutocompleteItem[] | null {
-	const trimmed = prefix.trimStart();
-	const parts = trimmed.split(/\s+/);
+export async function executeAntigravityCommand(
+	rawArgs: string,
+	ctx: ExtensionCommandContext,
+	deps: CommandDependencies,
+): Promise<void> {
+	const { processManager, coordinator, onRefreshProviderModels, onLogout } = deps;
+	coordinator.setActiveContext(ctx);
+	const tokens = rawArgs
+		.trim()
+		.split(/\s+/)
+		.filter((s) => s.length > 0);
+	const sub = (tokens[0] ?? "status").toLowerCase();
 
-	if (parts.length <= 1) {
-		const q = (parts[0] ?? "").toLowerCase();
-		const matches = SUBCOMMANDS.filter((c) => c.value.startsWith(q));
-		return matches.length > 0 ? matches : null;
+	switch (sub) {
+		case "status": {
+			await handleStatusSubcommand(ctx, coordinator);
+			return;
+		}
+		case "mode":
+		case "bridge": {
+			// Thin client: there is no way to run anything but Antigravity's own tools.
+			ctx.ui.notify(THIN_CLIENT_FIXED_MODE, "warning");
+			return;
+		}
+		case "agent-mode": {
+			await handleAgentModeSubcommand(tokens.slice(1), ctx, coordinator);
+			return;
+		}
+		case "refresh": {
+			ctx.ui.notify("Loading the Antigravity model catalog …", "info");
+			try {
+				const count = await onRefreshProviderModels(ctx);
+				ctx.ui.notify(`Antigravity model catalog reloaded (${count} models).`, "info");
+			} catch (error) {
+				ctx.ui.notify(
+					`Model reload failed: ${error instanceof Error ? error.message : String(error)}`,
+					"error",
+				);
+			}
+			return;
+		}
+		case "login": {
+			await handleLoginSubcommand(ctx, coordinator, onRefreshProviderModels);
+			return;
+		}
+		case "logout": {
+			await handleLogoutSubcommand(ctx, processManager, coordinator, onLogout);
+			return;
+		}
+		case "sessions":
+		case "import": {
+			await handleSessionsImportSubcommand(ctx, processManager, coordinator);
+			return;
+		}
+		default: {
+			ctx.ui.notify(
+				`Unknown subcommand "${sub}". Available: status, agent-mode, refresh, sessions, login, logout`,
+				"warning",
+			);
+		}
 	}
-
-	const sub = parts[0].toLowerCase();
-	const arg1 = (parts[1] ?? "").toLowerCase();
-
-	if (sub === "agent-mode" && parts.length === 2) {
-		return [
-			{ value: "agent-mode default", label: "default", description: "Ask before edits and commands, as the permission rules say" },
-			{ value: "agent-mode accept-edits", label: "accept-edits", description: "Approve file edits in the workspace automatically" },
-			{ value: "agent-mode plan", label: "plan", description: "Plan first, then act" },
-			{ value: "agent-mode auto", label: "auto", description: "Let Antigravity auto-approve safe actions when supported" },
-		].filter((i) => i.value.startsWith(`agent-mode ${arg1}`));
-	}
-
-	return null;
 }
 
-/** 注册统一的 `/agy` 斜杠命令入口 */
+/** Register the `/agy` slash command entrypoint. */
 export function registerAntigravityCommands(deps: CommandDependencies): void {
-	const { pi, processManager, coordinator, onRefreshProviderModels, onLogout } = deps;
-
-	pi.registerCommand("agy", {
-		description: "Antigravity: status, agy execution mode, model refresh, sessions, login",
-		getArgumentCompletions: (prefix) => buildCompletions(prefix),
-		handler: async (rawArgs: string, ctx: ExtensionCommandContext) => {
-			coordinator.setActiveContext(ctx);
-			const tokens = rawArgs
-				.trim()
-				.split(/\s+/)
-				.filter((s) => s.length > 0);
-			const sub = (tokens[0] ?? "status").toLowerCase();
-
-			switch (sub) {
-				case "status": {
-					await handleStatusSubcommand(ctx, coordinator);
-					return;
-				}
-				case "mode":
-				case "bridge": {
-					// Thin client: there is no way to run anything but Antigravity's own tools.
-					ctx.ui.notify(THIN_CLIENT_FIXED_MODE, "warning");
-					return;
-				}
-				case "agent-mode": {
-					await handleAgentModeSubcommand(tokens.slice(1), ctx, coordinator);
-					return;
-				}
-				case "refresh": {
-					ctx.ui.notify("Loading the Antigravity model catalog …", "info");
-					try {
-						const count = await onRefreshProviderModels(ctx);
-						ctx.ui.notify(`Antigravity model catalog reloaded (${count} models).`, "info");
-					} catch (error) {
-						ctx.ui.notify(
-							`Model reload failed: ${error instanceof Error ? error.message : String(error)}`,
-							"error",
-						);
-					}
-					return;
-				}
-				case "login": {
-					await handleLoginSubcommand(ctx, coordinator, onRefreshProviderModels);
-					return;
-				}
-				case "logout": {
-					await handleLogoutSubcommand(ctx, processManager, coordinator, onLogout);
-					return;
-				}
-				case "sessions":
-				case "import": {
-					await handleSessionsImportSubcommand(ctx, processManager, coordinator);
-					return;
-				}
-				default: {
-					ctx.ui.notify(
-						`Unknown subcommand "${sub}". Available: status, agent-mode, refresh, sessions, login, logout`,
-						"warning",
-					);
-				}
-			}
-		},
+	deps.pi.registerCommand("agy", {
+		description: ANTIGRAVITY_COMMAND_DESCRIPTION,
+		getArgumentCompletions: (prefix) => buildAntigravityCommandCompletions(prefix),
+		handler: (rawArgs: string, ctx: ExtensionCommandContext) =>
+			executeAntigravityCommand(rawArgs, ctx, deps),
 	});
 }
 

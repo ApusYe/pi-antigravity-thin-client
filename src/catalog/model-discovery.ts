@@ -6,9 +6,6 @@ import {
 	getBuiltinModels,
 	getBuiltinProviders,
 } from "@earendil-works/pi-ai/providers/all";
-import type { ProviderModelConfig } from "@earendil-works/pi-coding-agent";
-
-export type ChatModelConfig = Extract<ProviderModelConfig, { reasoning: boolean }>;
 import {
 	type AcpClientConnection,
 	type AcpProcessManager,
@@ -29,13 +26,31 @@ import {
 	resolveAgyConversationsDir,
 	resolveModelCachePath,
 } from "../config.ts";
+import {
+	ANTIGRAVITY_API_ID,
+	ANTIGRAVITY_BASE_URL,
+	ANTIGRAVITY_PROVIDER_ID,
+	buildThinkingLevelMap,
+	type ChatModelConfig,
+	type DiscoveredCatalogSnapshot,
+	EFFORT_SUFFIXES,
+	type EffortSuffix,
+	getObservedContextWindow,
+	hasNonZeroModelCost,
+	recordObservedContextWindow,
+} from "./catalog-cache.ts";
 
-export const ANTIGRAVITY_PROVIDER_ID = "antigravity";
-export const ANTIGRAVITY_API_ID = "antigravity-acp";
-export const ANTIGRAVITY_BASE_URL = "acp://antigravity-cli";
+export {
+	ANTIGRAVITY_API_ID,
+	ANTIGRAVITY_BASE_URL,
+	ANTIGRAVITY_PROVIDER_ID,
+	buildThinkingLevelMap,
+	type ChatModelConfig,
+	type DiscoveredCatalogSnapshot,
+	getObservedContextWindow,
+	recordObservedContextWindow,
+};
 
-const EFFORT_SUFFIXES = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
-type EffortSuffix = (typeof EFFORT_SUFFIXES)[number];
 const EFFORT_SUFFIX_SET: ReadonlySet<string> = new Set(EFFORT_SUFFIXES);
 const SAFE_SESSION_ID_RE = /^[\w-]+$/;
 
@@ -95,11 +110,6 @@ function cloneModelCost(cost: ChatModelConfig["cost"]): ChatModelConfig["cost"] 
 			? { tiers: cost.tiers.map((tier) => ({ ...tier })) }
 			: {}),
 	};
-}
-
-function hasNonZeroModelCost(cost: ChatModelConfig["cost"] | undefined): boolean {
-	if (!cost) return false;
-	return cost.input > 0 || cost.output > 0 || cost.cacheRead > 0 || cost.cacheWrite > 0;
 }
 
 function getBuiltinCostIndex(): Map<string, ChatModelConfig["cost"]> {
@@ -201,41 +211,13 @@ export function resolveBuiltinModelCost(
 	return cloneModelCost(ZERO_MODEL_COST);
 }
 
-export interface DiscoveredCatalogSnapshot {
-	version: 1;
-	updatedAt: number;
-	tier?: AcpTierInfo;
-	models: ChatModelConfig[];
-	modelEfforts: Record<string, EffortSuffix[]>;
-}
-
-/** 运行时从 usage_update.size 动态观测到的真实窗口上限表 */
-const runtimeObservedWindows = new Map<string, number>();
-
-/** 更新某模型在当前账号下实时回报的真实有效上下文窗口 */
-export function recordObservedContextWindow(modelId: string, size: number | undefined): boolean {
-	if (typeof size !== "number" || !Number.isFinite(size) || size < 16_000) {
-		return false;
-	}
-	const rounded = Math.floor(size);
-	if (runtimeObservedWindows.get(modelId) === rounded) {
-		return false;
-	}
-	runtimeObservedWindows.set(modelId, rounded);
-	return true;
-}
-
-export function getObservedContextWindow(modelId: string): number | undefined {
-	return runtimeObservedWindows.get(modelId);
-}
-
 /** 按模型家族推断默认上下文窗口与最大输出 Token 规格 */
 export function inferModelSpecs(modelId: string): {
 	contextWindow: number;
 	maxTokens: number;
 	supportsImage: boolean;
 } {
-	const observed = runtimeObservedWindows.get(modelId);
+	const observed = getObservedContextWindow(modelId);
 	const lower = modelId.toLowerCase();
 
 	if (lower.includes("gpt-oss")) {
@@ -268,20 +250,6 @@ export function inferModelSpecs(modelId: string): {
 		maxTokens: 32_768,
 		supportsImage: true,
 	};
-}
-
-/** 根据该模型实际支持的档位集合构建 Pi 原生 ThinkingLevelMap */
-export function buildThinkingLevelMap(supportedEfforts: readonly string[]): ThinkingLevelMap {
-	const allowed = new Set(supportedEfforts.map((e) => e.toLowerCase()));
-	const map: ThinkingLevelMap = {
-		minimal: allowed.has("minimal") ? "minimal" : null,
-		low: allowed.has("low") ? "low" : null,
-		medium: allowed.has("medium") ? "medium" : null,
-		high: allowed.has("high") ? "high" : null,
-		xhigh: allowed.has("xhigh") ? "xhigh" : null,
-		max: allowed.has("max") ? "max" : null,
-	};
-	return map;
 }
 
 function splitEffortSuffix(

@@ -1,18 +1,16 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Box, type Component, Container, Spacer, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import type { ActivitySnapshot } from "../background/activity-watcher.ts";
-import {
-	type AutonomousAction,
-	type AutonomousTrigger,
-	type AutonomousTurn,
-	type BackgroundTask,
-	formatDuration,
-	type SubagentStatus,
-	type SwarmMemberStatus,
-	singleLine,
-	splitAgyModel,
-	type TriggerOutcome,
+import type {
+	AutonomousAction,
+	AutonomousTrigger,
+	AutonomousTurn,
+	BackgroundTask,
+	SubagentStatus,
+	SwarmMemberStatus,
+	TriggerOutcome,
 } from "../background/agy-activity.ts";
+import { formatDuration, singleLine, splitAgyModel } from "../background/format-helpers.ts";
 
 let modelNames: (baseId: string) => string | undefined = () => undefined;
 
