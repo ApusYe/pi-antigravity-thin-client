@@ -385,6 +385,31 @@ async function main() {
 	});
 	await quit(target);
 
+	// 11. Cold discovery, native commands, empty compact reply and restart.
+	fs.rmSync(path.join(env.agentDir, "cache", "antigravity-commands"), { recursive: true, force: true });
+	target = await startPi([]);
+	mark = calls().length;
+	tmux("send-keys", "-t", target, "-l", "/agy go");
+	await waitFor(target, /Mock goal mode/);
+	tmux("send-keys", "-t", target, "Tab");
+	await sleep(300);
+	await type(target, " test");
+	await waitFor(target, /heard: \/goal test/);
+	await type(target, "/agy compact");
+	await waitFor(target, /80,000 → 20,000 tokens/);
+	await waitFor(target, /(?:1\.9|2\.0)%\/1\.0M/);
+	show("11: native compact and Pi context meter", target);
+	await type(target, "/agy mock-skill ok");
+	await waitFor(target, /heard: \/mock-skill ok/);
+	await quit(target);
+	target = await startPi(["--continue"]);
+	await type(target, "after compact");
+	await waitFor(target, /heard: after compact/);
+	check("11 native commands, compact and restart use the same conversation", () => {
+		assert.equal(new Set(prompts(mark).map((p) => p.sessionId)).size, 1);
+	});
+	await quit(target);
+
 	check("only the expected prompts reached agy", () =>
 		assert.deepEqual(promptsSent(0), [
 			...typedPrompt("first question alpha"),
@@ -400,6 +425,10 @@ async function main() {
 			...typedPrompt("steer mid tool mu"),
 			...typedPrompt("run a background task nu"),
 			...typedPrompt("steer during bg xi"),
+			...typedPrompt("/goal test"),
+			...typedPrompt("/compact"),
+			...typedPrompt("/mock-skill ok"),
+			...typedPrompt("after compact"),
 		]));
 }
 

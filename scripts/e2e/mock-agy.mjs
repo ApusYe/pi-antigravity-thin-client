@@ -117,6 +117,9 @@ rl.on("line", (line) => {
 			createConversation(id);
 			writeHistory(id, { cwd: p.cwd ?? "", items: [] });
 			log({ method: msg.method, sessionId: id });
+			update(id, { sessionUpdate: "available_commands_update", availableCommands: [
+				{ name: "goal", description: "Mock goal mode" }, { name: "compact", description: "Mock compression" },
+			] });
 			return reply(sessionResult(id));
 		}
 		case "session/resume":
@@ -203,6 +206,17 @@ rl.on("line", (line) => {
 				runningPrompts.set(p.sessionId, msg.id);
 				update(p.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Background deploy started." } });
 				return;
+			}
+			if (text === "/goal test") {
+				update(p.sessionId, { sessionUpdate: "usage_update", used: 80000, size: 1000000 });
+				update(p.sessionId, { sessionUpdate: "available_commands_update", availableCommands: [
+					{ name: "compact" }, { name: "mock-skill", description: "New skill" },
+				] });
+			}
+			if (text === "/compact") {
+				appendSteps(p.sessionId, [14]);
+				update(p.sessionId, { sessionUpdate: "usage_update", used: 20000, size: 1000000 });
+				return reply({ stopReason: "end_turn" });
 			}
 			const superseded = runningPrompts.get(p.sessionId);
 			if (superseded !== undefined) {

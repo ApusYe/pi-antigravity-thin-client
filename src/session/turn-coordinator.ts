@@ -1188,6 +1188,10 @@ export class TurnCoordinator {
 		return DEFAULT_SESSION_KEY;
 	}
 
+	onNativeCommands?: (commands: { name: string; description?: string }[]) => void;
+	// session/new and session/resume may announce commands before returning the session ID.
+	private readonly pendingCommands = new Map<string, { name: string; description?: string }[]>();
+
 	private handleSessionUpdate(notification: AcpSessionUpdateNotification): void {
 		const { sessionId, update } = notification;
 		this.updateTrace.record(notification, Boolean(this.ledgersByAgyId.get(sessionId)?.activePump));
@@ -1199,6 +1203,15 @@ export class TurnCoordinator {
 		}
 
 		const ledger = this.ledgersByAgyId.get(sessionId);
+		if (update.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)) {
+			if (ledger?.piSessionKey === this.resolveCurrentPiSessionKey()) {
+				this.onNativeCommands?.(update.availableCommands);
+			} else if (!ledger) {
+				this.pendingCommands.set(sessionId, update.availableCommands);
+				if (this.pendingCommands.size > 16) this.pendingCommands.delete(this.pendingCommands.keys().next().value!);
+			}
+			return;
+		}
 		if (!ledger) return;
 		ledger.lastActivityAtMs = Date.now();
 
@@ -3249,6 +3262,9 @@ export class TurnCoordinator {
 			this.ledgers.set(params.piSessionKey, ledger);
 			this.ledgersByAgyId.set(sessionInfo.sessionId, ledger);
 			boundToLedger = true;
+			const commands = this.pendingCommands.get(sessionInfo.sessionId);
+			this.pendingCommands.delete(sessionInfo.sessionId);
+			if (commands && ledger.piSessionKey === this.resolveCurrentPiSessionKey()) this.onNativeCommands?.(commands);
 			updateAntigravityStatusBar(
 				this.activeContext,
 				this.currentConfig,
