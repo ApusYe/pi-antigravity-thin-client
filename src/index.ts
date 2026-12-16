@@ -47,7 +47,7 @@ import {
 	setAgyModelNames,
 } from "./ui/background-activity.ts";
 import { updateAntigravityStatusBar, type RuntimeTelemetrySnapshot } from "./ui/status-bar.ts";
-import { NativeCommands, commandItems, compactReport } from "./ui/native-commands.ts";
+import { NativeCommands, commandItems, compactReduction, compactMeterReport, compactReport } from "./ui/native-commands.ts";
 import {
 	ANTIGRAVITY_COMMAND_DESCRIPTION,
 	buildAntigravityCommandCompletions,
@@ -137,7 +137,13 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	const toolActivation = new ToolActivationController(pi);
 
 	let native: NativeCommands | undefined;
-	let compact: { session: string; before: RuntimeTelemetrySnapshot } | undefined;
+	let compact: {
+		session: string;
+		model: string;
+		before: RuntimeTelemetrySnapshot;
+		meter: ReturnType<ExtensionContext["getContextUsage"]>;
+		phase: "request" | "waiting" | "followup";
+	} | undefined;
 	let runtime: AgyRuntime | undefined;
 	let runtimePromise: Promise<AgyRuntime> | undefined;
 
@@ -528,6 +534,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	let activePiSessionId: string | undefined;
 
 	pi.on("session_start", async (_event, ctx) => {
+		compact = undefined;
 		let nextPiSessionId: string | undefined;
 		try {
 			nextPiSessionId = ctx.sessionManager?.getSessionId?.();
@@ -595,6 +602,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("model_select", (_event, ctx) => {
+		compact = undefined;
 		latestContext = ctx;
 		toolActivation.syncForContext(ctx, runtime?.coordinator.config ?? currentConfig);
 		if (runtime) {
@@ -638,8 +646,14 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	pi.on("before_agent_start", (event, ctx) => {
 		if (ctx.model?.provider === ANTIGRAVITY_PROVIDER_ID && event.messageType === "user" && /^\/compact(?:\s|$)/.test(event.prompt)) {
 			const session = ctx.sessionManager.getSessionId();
-			compact = { session, before: runtime?.coordinator.getTelemetrySnapshot(session) ?? {} };
+			compact = { session, model: ctx.model.id, before: runtime?.coordinator.getTelemetrySnapshot(session) ?? {},
+				meter: ctx.getContextUsage(), phase: "request" };
 			ctx.ui.notify("Requesting Antigravity context compaction …", "info");
+		} else if (compact?.phase === "waiting") {
+			if (event.messageType === "user" && !event.prompt.trimStart().startsWith("/") &&
+				ctx.model?.provider === ANTIGRAVITY_PROVIDER_ID && ctx.model.id === compact.model &&
+				ctx.sessionManager.getSessionId() === compact.session) compact.phase = "followup";
+			else compact = undefined;
 		}
 		latestContext = ctx;
 		toolActivation.syncForContext(ctx, runtime?.coordinator.config ?? currentConfig);
@@ -667,7 +681,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	// A native compact may return no text or billable generation. Pi reads
 	// totalTokens for its context meter; keep the actual billing fields intact.
 	pi.on("message_end", ({ message }, ctx) => {
-		if (!compact || message.role !== "assistant" || message.provider !== ANTIGRAVITY_PROVIDER_ID ||
+		if (compact?.phase !== "request" || message.role !== "assistant" || message.provider !== ANTIGRAVITY_PROVIDER_ID ||
 			message.stopReason !== "stop" || compact.session !== ctx.sessionManager.getSessionId()) return;
 		const after = runtime?.coordinator.getTelemetrySnapshot(compact.session);
 		if (!after?.agySessionId || after.agySessionId !== compact.before.agySessionId ||
@@ -688,13 +702,24 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 			updateAntigravityStatusBar(ctx, rt.coordinator.config, rt.coordinator.getTelemetrySnapshot());
 			return;
 		}
-		if (compact?.session === ctx.sessionManager.getSessionId()) {
-			const { before, session } = compact;
+		if (compact && compact.phase !== "waiting") {
+			const check = compact;
 			compact = undefined;
-			if (event.outcome === "completed" && stopReason === "stop") {
-				ctx.ui.notify(compactReport(before, rt.coordinator.getTelemetrySnapshot(session)), "info");
-			} else {
-				ctx.ui.notify("Antigravity /compact did not finish normally.", "warning");
+			const { before, session, phase } = check;
+			const after = rt.coordinator.getTelemetrySnapshot(session);
+			const same = session === ctx.sessionManager.getSessionId() && check.model === ctx.model.id &&
+				!!before.agySessionId && before.agySessionId === after.agySessionId;
+			if (event.outcome !== "completed" || stopReason !== "stop") {
+				if (phase === "request") ctx.ui.notify("Antigravity /compact did not finish normally.", "warning");
+			} else if (same && phase === "request" && !compactReduction(before, after)) {
+				compact = { ...check, phase: "waiting" };
+				ctx.ui.notify("Antigravity /compact returned. Will check context usage on your next message.", "info");
+			} else if (same) {
+				const estimate = phase === "followup" && before.usedTokens === after.usedTokens
+					? compactMeterReport(check.meter, ctx.getContextUsage()) : undefined;
+				ctx.ui.notify(estimate ?? compactReport(before, after), "info");
+			} else if (phase === "request") {
+				ctx.ui.notify("Antigravity /compact returned. No comparable session baseline.", "info");
 			}
 		}
 		if (
@@ -718,7 +743,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("agent_end", (_event, ctx) => {
-		compact = undefined;
+		if (compact?.phase !== "waiting") compact = undefined;
 		if (!runtime) return;
 		runtime.coordinator.cancelActiveTurnForPiSession(ctx.sessionManager.getSessionId());
 		updateAntigravityStatusBar(ctx, runtime.coordinator.config, runtime.coordinator.getTelemetrySnapshot());
@@ -732,6 +757,7 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("session_tree", (_event, ctx) => {
+		compact = undefined;
 		latestContext = ctx;
 		if (!runtime) return;
 		runtime.coordinator.setActiveContext(ctx);

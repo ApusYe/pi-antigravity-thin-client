@@ -90,6 +90,7 @@ const sessionResult = (sessionId) => ({ sessionId, configOptions: CONFIG_OPTIONS
 const update = (sessionId, u) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: u } });
 /** Prompts agy is still working on, by conversation; `session/cancel` ends them. */
 const runningPrompts = new Map();
+const delayedCompact = new Set();
 
 const rl = readline.createInterface({ input: process.stdin });
 rl.on("close", () => {
@@ -213,8 +214,16 @@ rl.on("line", (line) => {
 					{ name: "compact" }, { name: "mock-skill", description: "New skill" },
 				] });
 			}
+			if (text === "prepare delayed compact") {
+				delayedCompact.add(p.sessionId);
+				update(p.sessionId, { sessionUpdate: "usage_update", used: 266000, size: 1000000 });
+			}
+			if (text === "check delayed compact" && delayedCompact.delete(p.sessionId)) {
+				update(p.sessionId, { sessionUpdate: "usage_update", used: 22000, size: 1000000 });
+			}
 			if (text === "/compact") {
 				appendSteps(p.sessionId, [14]);
+				if (delayedCompact.has(p.sessionId)) return reply({ stopReason: "end_turn" });
 				update(p.sessionId, { sessionUpdate: "usage_update", used: 20000, size: 1000000 });
 				return reply({ stopReason: "end_turn" });
 			}

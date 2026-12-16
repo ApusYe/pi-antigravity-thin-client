@@ -401,6 +401,13 @@ async function main() {
 	show("11: native compact and Pi context meter", target);
 	await type(target, "/agy mock-skill ok");
 	await waitFor(target, /heard: \/mock-skill ok/);
+	await type(target, "prepare delayed compact");
+	await waitFor(target, /heard: prepare delayed compact/);
+	await type(target, "/agy compact");
+	await waitFor(target, /Will check context usage on your next message/);
+	await type(target, "check delayed compact");
+	await waitFor(target, /266,000 → 22,000 tokens \(91.7% less\). 26.6% → 2.2%/);
+	show("11: delayed ACP context usage", target);
 	await quit(target);
 	target = await startPi(["--continue"]);
 	await type(target, "after compact");
@@ -428,6 +435,9 @@ async function main() {
 			...typedPrompt("/goal test"),
 			...typedPrompt("/compact"),
 			...typedPrompt("/mock-skill ok"),
+			...typedPrompt("prepare delayed compact"),
+			...typedPrompt("/compact"),
+			...typedPrompt("check delayed compact"),
 			...typedPrompt("after compact"),
 		]));
 }

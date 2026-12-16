@@ -146,11 +146,28 @@ export class NativeCommands {
 	}
 }
 
-export function compactReport(before: RuntimeTelemetrySnapshot, after: RuntimeTelemetrySnapshot): string {
+export function compactReduction(before: RuntimeTelemetrySnapshot, after: RuntimeTelemetrySnapshot): string | undefined {
 	const a = before.usedTokens, b = after.usedTokens;
 	if (!before.agySessionId || before.agySessionId !== after.agySessionId || a === undefined || b === undefined ||
 		!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a <= 0 || b <= 0 || a <= b) {
-		return "Antigravity /compact returned. No context reduction confirmed by ACP.";
+		return undefined;
 	}
-	return `Antigravity /compact: ${a.toLocaleString("en-US")} → ${b.toLocaleString("en-US")} tokens (${(((a - b) * 100) / a).toFixed(1)}% less).`;
+	const window = before.windowSize;
+	const levels = window && window === after.windowSize && window >= a && Number.isSafeInteger(window)
+		? ` ${(100 * a / window).toFixed(1)}% → ${(100 * b / window).toFixed(1)}%.` : "";
+	return `Antigravity /compact: ${a.toLocaleString("en-US")} → ${b.toLocaleString("en-US")} tokens (${(((a - b) * 100) / a).toFixed(1)}% less).${levels}`;
+}
+
+export function compactReport(before: RuntimeTelemetrySnapshot, after: RuntimeTelemetrySnapshot): string {
+	return compactReduction(before, after) ?? "Antigravity /compact returned. No context reduction confirmed by ACP.";
+}
+
+type Meter = { percent: number | null; contextWindow: number } | undefined;
+
+// Pi's estimate is not ACP evidence. Never mix the two sources or compare an empty compact reply.
+export function compactMeterReport(before: Meter, after: Meter): string | undefined {
+	const a = before?.percent, b = after?.percent;
+	if (!before || !after || before.contextWindow !== after.contextWindow || !(before.contextWindow > 0) ||
+		!a || !b || !(a <= 100 && a > b && b > 0) || a.toFixed(1) === b.toFixed(1)) return;
+	return `After /compact, Pi context estimate: ${a.toFixed(1)}% → ${b.toFixed(1)}% (not confirmed by ACP).`;
 }

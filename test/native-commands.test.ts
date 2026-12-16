@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DEFAULT_BRIDGE_CONFIG } from "../src/config.ts";
-import { commandItems, compactReport, NativeCommands } from "../src/ui/native-commands.ts";
+import { commandItems, compactMeterReport, compactReport, NativeCommands } from "../src/ui/native-commands.ts";
 import { buildAntigravityCommandCompletions } from "../src/ui/tool-activation.ts";
 
 test("ACP items preserve skill names but cannot shadow management commands or inject terminal controls", () => {
@@ -49,4 +49,13 @@ test("compact never claims savings for missing, stale, invalid or cross-session 
 	}
 	assert.match(compactReport(start, { agySessionId: "b", usedTokens: 3000 }), /No context reduction confirmed/);
 	assert.match(compactReport(start, { ...start, usedTokens: 3000 }), /10,000 → 3,000 tokens \(70.0% less\)/);
+});
+
+test("labels Pi estimates separately and only compares matching context windows", () => {
+	const meter = { percent: 26.6, contextWindow: 1_000_000 };
+	assert.match(compactMeterReport(meter, { ...meter, percent: 2.2 }) ?? "", /26.6% → 2.2% \(not confirmed by ACP\)/);
+	for (const percent of [null, 0, 26.59, 26.6, 27, NaN]) {
+		assert.equal(compactMeterReport(meter, { ...meter, percent }), undefined);
+	}
+	assert.equal(compactMeterReport(meter, { percent: 2.2, contextWindow: 200_000 }), undefined);
 });
