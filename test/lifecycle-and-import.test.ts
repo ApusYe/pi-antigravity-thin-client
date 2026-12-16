@@ -688,6 +688,21 @@ describe("BackgroundActivityController lifecycle & cross-session safety", () => 
 });
 
 describe("extension lifecycle hooks (src/index.ts)", () => {
+	it("allows tree navigation but never asks Antigravity for a Pi branch summary", async () => {
+		const harness = createExtensionHarness();
+		antigravityBridgeExtension(harness.pi);
+		const [gate] = harness.handlers.get("session_before_tree") ?? [];
+		assert.ok(gate);
+		const opts = { cwd: os.tmpdir(), piSessionId: "pi-tree" };
+		const agy = createUiContext(opts);
+		const other = createUiContext({ ...opts, provider: "other" });
+		const event = { preparation: { userWantsSummary: true } };
+		assert.equal(await gate(event, other.ctx), undefined);
+		assert.equal(await gate({ preparation: { userWantsSummary: false } }, agy.ctx), undefined);
+		assert.deepEqual(await gate(event, agy.ctx), { cancel: true });
+		assert.match(agy.ui.notes[0].message, /without a branch summary/);
+	});
+
 	it("redirects manual Pi compaction only for Antigravity, without starting a model turn", async () => {
 		const harness = createExtensionHarness();
 		antigravityBridgeExtension(harness.pi);

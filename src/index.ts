@@ -756,10 +756,17 @@ export default function antigravityBridgeExtension(pi: ExtensionAPI): void {
 		updateAntigravityStatusBar(ctx, runtime.coordinator.config, runtime.coordinator.getTelemetrySnapshot());
 	});
 
+	pi.on("session_before_tree", (event, ctx) => {
+		if (ctx.model?.provider !== ANTIGRAVITY_PROVIDER_ID || !event.preparation.userWantsSummary) return;
+		ctx.ui.notify("Antigravity manages its own history. Navigate without a branch summary.", "warning");
+		return { cancel: true };
+	});
+
 	pi.on("session_tree", (_event, ctx) => {
 		compact = undefined;
 		latestContext = ctx;
 		if (!runtime) return;
+		runtime.coordinator.markTreeNavigation(ctx.sessionManager.getSessionId());
 		runtime.coordinator.setActiveContext(ctx);
 		runtime.background.sync(ctx);
 		updateAntigravityStatusBar(ctx, runtime.coordinator.config, runtime.coordinator.getTelemetrySnapshot());
